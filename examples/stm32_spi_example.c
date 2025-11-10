@@ -1,0 +1,187 @@
+/**
+ * @file stm32_spi_example.c
+ * @brief MT6835 STM32 SPI Example using HAL
+ *
+ * This example demonstrates how to use the MT6835 driver with STM32
+ * using the Hardware Abstraction Layer (HAL) and SPI interface.
+ *
+ * Hardware Setup:
+ * - SPI1 configured in master mode
+ * - CS: PA4 (or any GPIO)
+ * - SCK: PA5
+ * - MISO: PA6
+ * - MOSI: PA7
+ *
+ * Configuration in STM32CubeMX:
+ * - SPI1: Mode=Full-Duplex Master, NSS=Software, Prescaler=16 (for 16MHz max)
+ * - Clock Configuration: Ensure SPI clock <= 16MHz
+ */
+
+#include "main.h"
+#include "mt6835.h"
+#include <stdio.h>
+#include <string.h>
+
+/* External handles (configured by CubeMX) */
+extern SPI_HandleTypeDef hspi1;
+extern UART_HandleTypeDef huart2;  // For printf
+
+/* MT6835 instance */
+static mt6835_t encoder;
+static mt6835_hal_t hal;
+
+/* CS Pin definition */
+#define MT6835_CS_PORT  GPIOA
+#define MT6835_CS_PIN   GPIO_PIN_4
+
+/* ============================================================================
+ * HAL Implementation for STM32
+ * ============================================================================ */
+
+int stm32_spi_transfer(mt6835_t *handle, const uint8_t *tx_data,
+                       uint8_t *rx_data, uint16_t length)
+{
+    HAL_StatusTypeDef status;
+
+    /* Pull CS low */
+    HAL_GPIO_WritePin(MT6835_CS_PORT, MT6835_CS_PIN, GPIO_PIN_RESET);
+
+    /* SPI transfer */
+    status = HAL_SPI_TransmitReceive(&hspi1, (uint8_t*)tx_data, rx_data,
+                                     length, HAL_MAX_DELAY);
+
+    /* Pull CS high */
+    HAL_GPIO_WritePin(MT6835_CS_PORT, MT6835_CS_PIN, GPIO_PIN_SET);
+
+    return (status == HAL_OK) ? 0 : -1;
+}
+
+void stm32_delay_ms(uint32_t ms)
+{
+    HAL_Delay(ms);
+}
+
+void stm32_delay_us(uint32_t us)
+{
+    /* Implement microsecond delay using DWT or TIM */
+    uint32_t start = DWT->CYCCNT;
+    uint32_t cycles = (SystemCoreClock / 1000000) * us;
+
+    while ((DWT->CYCCNT - start) < cycles) {
+        __NOP();
+    }
+}
+
+/* ============================================================================
+ * Printf redirection to UART
+ * ============================================================================ */
+
+int _write(int file, char *ptr, int len)
+{
+    HAL_UART_Transmit(&huart2, (uint8_t*)ptr, len, HAL_MAX_DELAY);
+    return len;
+}
+
+/* ============================================================================
+ * MT6835 Initialization
+ * ============================================================================ */
+
+void MT6835_Init(void)
+{
+    printf("MT6835 STM32 SPI Example\r\n");
+    printf("==========================\r\n");
+
+    /* Enable DWT for microsecond delays */
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CYCCNT = 0;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+
+    /* Setup HAL */
+    memset(&hal, 0, sizeof(mt6835_hal_t));
+    hal.spi_transfer = stm32_spi_transfer;
+    hal.delay_ms = stm32_delay_ms;
+    hal.delay_us = stm32_delay_us;
+    hal.cs_pin = MT6835_CS_PIN;
+
+    /* Get default configuration */
+    mt6835_config_t config;
+    mt6835_get_default_config(&config);
+    config.mode = MT6835_MODE_SPI;
+
+    /* Initialize encoder */
+    int ret = mt6835_init(&encoder, &hal, &config);
+    if (ret != MT6835_OK) {
+        printf("Error initializing MT6835: %d\r\n", ret);
+        Error_Handler();
+    }
+
+    /* Perform self-test */
+    ret = mt6835_self_test(&encoder);
+    if (ret != MT6835_OK) {
+        printf("Self-test failed: %d\r\n", ret);
+    } else {
+        printf("Self-test passed!\r\n");
+    }
+
+    /* Read and print status */
+    mt6835_status_t status;
+    ret = mt6835_spi_read_status(&encoder, &status);
+    if (ret == MT6835_OK) {
+        printf("\r\nStatus:\r\n");
+        printf("  Mag field high: %s\r\n", status.mag_field_high ? "YES" : "NO");
+        printf("  Mag field low: %s\r\n", status.mag_field_low ? "YES" : "NO");
+        printf("  Error: %s\r\n", status.error ? "YES" : "NO");
+    }
+
+    printf("\r\nStarting angle readings...\r\n");
+}
+
+/* ============================================================================
+ * MT6835 Update (call in main loop)
+ * ============================================================================ */
+
+void MT6835_Update(void)
+{
+    mt6835_angle_t angle;
+
+    /* Read angle */
+    int ret = mt6835_spi_read_angle(&encoder, &angle);
+
+    if (ret == MT6835_OK) {
+        /* Print angle data */
+        printf("Angle: %.2f deg (%.4f rad) | Raw: %lu\r\n",
+               angle.angle_deg, angle.angle_rad, angle.raw_angle);
+    } else {
+        printf("Error reading angle: %d\r\n", ret);
+    }
+}
+
+/* ============================================================================
+ * Example main() usage
+ * ============================================================================ */
+
+#ifdef EXAMPLE_MAIN
+
+int main(void)
+{
+    /* HAL initialization */
+    HAL_Init();
+    SystemClock_Config();
+
+    /* Initialize peripherals (generated by CubeMX) */
+    MX_GPIO_Init();
+    MX_SPI1_Init();
+    MX_USART2_UART_Init();
+
+    /* Initialize MT6835 */
+    MT6835_Init();
+
+    /* Main loop */
+    while (1)
+    {
+        MT6835_Update();
+        HAL_Delay(100);  // Update every 100ms
+    }
+}
+
+#endif /* EXAMPLE_MAIN */
